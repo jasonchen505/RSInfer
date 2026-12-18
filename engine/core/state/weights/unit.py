@@ -131,26 +131,35 @@ class WeightStore:
 
     def declare(self, decls: Sequence[WeightDecl], *,
                 allocate: Callable[[WeightDecl], torch.Tensor | None] | None = None) -> None:
-        """A model may supply storage for weights shared over a device group; refit writes it in place."""
-        moved = False
-        existing = bool(self.decls)
-        decls = [d for d in decls if self.decls.get(d.name) != d]
+        """The model's complete set of weights: a name declared before and not in ``decls`` is dropped,
+        and a changed one is allocated again. A model may supply storage for weights shared over a
+        device group; refit writes it in place."""
+        decls = list(decls)
+        seen: set[str] = set()
         for d in decls:
-            self.tensors.pop(d.name, None)
-            self.decls.pop(d.name, None)
-            self.filled.discard(d.name)
-            if d.name in self.buffers_:
-                self.platform.free(self.buffers_.pop(d.name))
-                moved = True
-        if decls and not self.asleep:
+            if d.name in seen:
+                raise ValueError(f"duplicate weight declaration {d.name!r}")
+            seen.add(d.name)
+        removed = [name for name in self.decls if name not in seen]
+        changed = [d for d in decls if self.decls.get(d.name) != d]
+        if not removed and not changed:
+            return
+        existing = bool(self.decls)
+        for name in [*removed, *(d.name for d in changed)]:
+            self.tensors.pop(name, None)
+            self.decls.pop(name, None)
+            self.filled.discard(name)
+            if name in self.buffers_:
+                self.platform.free(self.buffers_.pop(name))
+        self.generation += existing
+        if not self.asleep:
             # As the state stores do: memory freed before (this store's, or that of the instances a
             # change unloaded) stays in PyTorch's cache, and these allocations would be cut out of
             # its blocks. A rollback after a failed reload then had the old weights pin the blocks
             # the failed attempt freed, and the old state pools no longer fit
             # (doc/framework-bugs/2026-11-13-a-weight-dtype-change-runs-out-of-memory-and-its-rollback-is-unconfirmed.md).
             torch.cuda.empty_cache()
-        for d in decls:
-            moved |= existing
+        for d in changed:
             if self.asleep:
                 self.tensors[d.name] = torch.empty(d.shape, dtype=META_DTYPES[d.format], device="meta")
             elif allocate is not None and (tensor := allocate(d)) is not None:
@@ -159,8 +168,6 @@ class WeightStore:
                 buf = self.platform.alloc(0, 0, shape=d.shape, dtype=d.format)
                 self.buffers_[d.name], self.tensors[d.name] = buf, self.platform.tensor(buf)
             self.decls[d.name] = d
-            self.filled.discard(d.name)
-        self.generation += moved
 
     def register(self, loader: WeightLoader) -> Callable[[], None]:
         return self.loaders.register(loader)
@@ -168,7 +175,7 @@ class WeightStore:
     def load(self) -> None:
         if self.asleep or set(self.decls) <= self.filled:
             return
-        self.fill(self.path)
+        self.fill(self.source if self.loads else self.path)  # keep what a committed refit loaded
 
     def fill(self, path: str) -> None:
         """Every declared tensor from the checkpoint at ``path``, or dummy weights for ``""``."""
@@ -178,16 +185,19 @@ class WeightStore:
             loaders = self.loaders.items()
             if len(loaders) != 1:
                 raise RuntimeError(f"weights need exactly one registered loader, got {len(loaders)}")
+            files = safetensors_files(path)
             # Optional SelectiveWeightLoader hooks on the loader owner (``wants_weight`` / ``weight_rows``)
             # allow models to filter checkpoint tensors or slice sharded tables before reading.
             owner = getattr(loaders[0], "__self__", None)
             wants, rows = getattr(owner, "wants_weight", None), getattr(owner, "weight_rows", None)
-            loaded = loaders[0](safetensors_weights_iterator(safetensors_files(path), wants, rows), self.tensors)
+            self.filled.clear()  # loaders write in place: a partial write must reload on rollback
+            loaded = loaders[0](safetensors_weights_iterator(files, wants, rows), self.tensors)
             missing = sorted(set(self.decls) - loaded)
             if missing:
                 raise RuntimeError(f"the checkpoint at {path} has no weights for {missing[:8]}")
             self.loaded_from = path
         else:
+            self.filled.clear()
             initialize_dummy_weights(self.tensors, seed=self.seed)
             self.loaded_from = f"dummy:{self.seed}"
         self.source = path
