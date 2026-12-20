@@ -281,6 +281,18 @@ def worker(rank: int) -> dict[str, Any]:
     return {**WORKER, "index": rank}
 
 
+def worker_env(recipe: types.ModuleType, cuda: bool) -> dict[str, str]:
+    """Worker ``RoleSpec`` env: recipe defaults on CUDA, with ``OMP_NUM_THREADS=1`` unless set."""
+    if not cuda:
+        return {}
+    out = dict(getattr(recipe, "WORKER_ENV", {}))
+    if os.environ.get("OMP_NUM_THREADS"):
+        out.pop("OMP_NUM_THREADS", None)
+    else:
+        out.setdefault("OMP_NUM_THREADS", "1")
+    return out
+
+
 def hicache_config(args: argparse.Namespace) -> dict[str, Any]:
     """``--hicache-*``. The shared store sits under host memory: without ``--hicache-size`` there is
     neither, so asking for one alone is an error rather than a cache silently off."""
@@ -390,7 +402,7 @@ def plan(args: argparse.Namespace) -> tuple[Path, Path, dict[str, float], types.
         roles=[RoleSpec("frontend", [], hosts=[host]), RoleSpec("sched", [], hosts=[host], leads_epochs=True),
                RoleSpec("worker", workers, per_rank=True, platform="cuda_graph" if graphs else "torch_eager",
                         platform_options={"cuda": 1} if cuda else {},
-                        env=dict(getattr(recipe, "WORKER_ENV", {})) if cuda else {})])
+                        env=worker_env(recipe, cuda))])
     config: dict[str, Any] = {
         # frontend
         "frontend.model": args.served_model_name or recipe.SERVED_NAME,
